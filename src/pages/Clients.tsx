@@ -10,6 +10,7 @@ import { useI18n } from '../i18n/I18nProvider'
 import { Button, Card, PageTitle, Spinner } from '../components/ui'
 import { PlatformTag, platformStyle } from '../components/PlatformTag'
 import ClientProfile, { CategoryChip } from '../components/ClientProfile'
+import { useEscape } from '../lib/useEscape'
 
 type ConvLink = { conversation: { id: string }[] | { id: string } | null }
 // The table loads only the columns it shows; the opened profile loads the full client.
@@ -35,6 +36,7 @@ export default function Clients() {
   const [platform, setPlatform] = useState<'all' | Platform>('all')
   const [dupOnly, setDupOnly] = useState(false)
   const [openId, setOpenId] = useState<string | null>(null)
+  useEscape(() => setOpenId(null), openId !== null)
   const search = useDebounced(query.trim())
 
   // Filters run on the server; the same builder serves pages and single-row realtime refreshes.

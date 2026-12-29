@@ -12,6 +12,7 @@ import BroadcastDialog from '../components/BroadcastDialog'
 import { useAuth } from '../auth/AuthProvider'
 import { useI18n } from '../i18n/I18nProvider'
 import { Button, Card, ErrorText, Input, Spinner } from '../components/ui'
+import { useEscape } from '../lib/useEscape'
 
 const WINDOW_MS = 24 * 60 * 60 * 1000
 
@@ -770,6 +771,7 @@ function Thread({ conv, people, categories, onBack, onChanged }: { conv: Convers
 }
 
 function SimulateDialog({ onClose }: { onClose: () => void }) {
+  useEscape(onClose)
   const { t } = useI18n()
   const [platform, setPlatform] = useState<Platform>('whatsapp')
   const [name, setName] = useState('')
