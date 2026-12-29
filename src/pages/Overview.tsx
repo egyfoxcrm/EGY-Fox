@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
 import type { Client, Conversation, Profile } from '../lib/types'
@@ -7,6 +7,7 @@ import { useAuth } from '../auth/AuthProvider'
 import { useI18n } from '../i18n/I18nProvider'
 import { Badge, Card, PageTitle } from '../components/ui'
 import { PlatformTag } from '../components/PlatformTag'
+import { PAGE, upsertSorted } from '../lib/paging'
 
 type Lead = Pick<Client, 'id' | 'name' | 'platform' | 'rep_id' | 'created_at'> & {
   conversation: { id: string; assigned_rep_id: string | null }[] | { id: string; assigned_rep_id: string | null } | null
@@ -25,62 +26,151 @@ export default function Overview() {
   const { isOwner } = useAuth()
   const navigate = useNavigate()
   const [reps, setReps] = useState<Profile[]>([])
-  const [leads, setLeads] = useState<Lead[] | null>(null)
+  const [leadCount, setLeadCount] = useState<number | null>(null)
+  const [leads, setLeads] = useState<Lead[] | null>(null) // loaded only while the list is shown
   const [openChats, setOpenChats] = useState<number | null>(null)
   const [showLeads, setShowLeads] = useState(false)
-  const [openList, setOpenList] = useState<OpenChat[]>([])
+  const [repCounts, setRepCounts] = useState<Record<string, number>>({}) // open chats per rep id, and 'waiting'
+  const [openList, setOpenList] = useState<OpenChat[]>([]) // the expanded rep's chats
   const [openRep, setOpenRep] = useState<string | null>(null) // rep id or 'waiting'
 
+  const midnightIso = () => {
+    const d = new Date()
+    d.setHours(0, 0, 0, 0)
+    return d.toISOString()
+  }
+  const activeIds = reps.filter((r) => r.is_active).map((r) => r.id).join(',')
+
+  // Every number is a count query (head: true): no rows are downloaded just to count them.
+  // Counts respect RLS: the owner sees everyone's, a rep sees their own.
+  const loadCounts = useCallback(async () => {
+    const head = { count: 'exact' as const, head: true }
+    const [c, o] = await Promise.all([
+      supabase.from('clients').select('id', head).gte('created_at', midnightIso()),
+      supabase.from('conversations').select('id', head).eq('status', 'open'),
+    ])
+    setLeadCount(c.count ?? 0)
+    setOpenChats(o.count ?? 0)
+    if (!isOwner) return
+    const ids = activeIds ? activeIds.split(',') : []
+    const per = await Promise.all([
+      supabase.from('conversations').select('id', head).eq('status', 'open').is('assigned_rep_id', null),
+      ...ids.map((id) => supabase.from('conversations').select('id', head).eq('status', 'open').eq('assigned_rep_id', id)),
+    ])
+    const next: Record<string, number> = { waiting: per[0].count ?? 0 }
+    ids.forEach((id, i) => (next[id] = per[i + 1].count ?? 0))
+    setRepCounts(next)
+  }, [isOwner, activeIds])
+
+  const leadsQuery = () =>
+    supabase
+      .from('clients')
+      .select('id, name, platform, rep_id, created_at, conversation:conversations(id, assigned_rep_id)')
+      .gte('created_at', midnightIso())
+  const loadLeads = useCallback(async () => {
+    const { data } = await leadsQuery().order('created_at', { ascending: false }).limit(PAGE)
+    setLeads((data as Lead[]) ?? [])
+  }, [])
+
+  const chatsQuery = (rep: string) => {
+    const q = supabase
+      .from('conversations')
+      .select('id, assigned_rep_id, unread_count, last_message_at, last_message_preview, client:clients(name, platform)')
+      .eq('status', 'open')
+    return rep === 'waiting' ? q.is('assigned_rep_id', null) : q.eq('assigned_rep_id', rep)
+  }
+  const loadChats = useCallback(async (rep: string) => {
+    const { data } = await chatsQuery(rep).order('last_message_at', { ascending: false }).limit(PAGE)
+    setOpenList((data as unknown as OpenChat[]) ?? [])
+  }, [])
+
   useEffect(() => {
-    const load = () =>
+    if (showLeads) void loadLeads()
+    else setLeads(null)
+  }, [showLeads, loadLeads])
+
+  useEffect(() => {
+    setOpenList([])
+    if (openRep) void loadChats(openRep)
+  }, [openRep, loadChats])
+
+  useEffect(() => {
+    void loadCounts()
+  }, [loadCounts])
+
+  // Realtime handlers read the latest state through refs.
+  const live = useRef({ loadCounts, showLeads, openRep, leads })
+  useEffect(() => {
+    live.current = { loadCounts, showLeads, openRep, leads }
+  })
+
+  useEffect(() => {
+    const loadReps = () =>
       supabase
         .from('profiles')
         .select('*')
         .eq('role', 'rep')
         .order('full_name')
         .then(({ data }) => setReps((data as Profile[]) ?? []))
-    load()
-    // Owner: every open chat, grouped by rep below (RLS gives a rep only their own, so it's owner-only UI).
-    const loadOpen = async () => {
-      const { data } = await supabase
-        .from('conversations')
-        .select('id, assigned_rep_id, unread_count, last_message_at, last_message_preview, client:clients(name, platform)')
-        .eq('status', 'open')
-        .order('last_message_at', { ascending: false })
-        .limit(1000)
-      setOpenList((data as unknown as OpenChat[]) ?? [])
+    loadReps()
+    // Many changes arrive in bursts (a message updates its chat several times): count once per burst.
+    let timer: number | undefined
+    const recount = () => {
+      window.clearTimeout(timer)
+      timer = window.setTimeout(() => void live.current.loadCounts(), 800)
     }
-    void loadOpen()
-    // Counts respect RLS: the owner sees everyone's, a rep sees their own.
-    const loadCounts = async () => {
-      const midnight = new Date()
-      midnight.setHours(0, 0, 0, 0)
-      const [c, o] = await Promise.all([
-        supabase
-          .from('clients')
-          .select('id, name, platform, rep_id, created_at, conversation:conversations(id, assigned_rep_id)')
-          .gte('created_at', midnight.toISOString())
-          .order('created_at', { ascending: false })
-          .limit(500),
-        supabase.from('conversations').select('id', { count: 'exact', head: true }).eq('status', 'open'),
-      ])
-      setLeads((c.data as Lead[]) ?? [])
-      setOpenChats(o.count ?? 0)
+    const refreshChat = async (id: string) => {
+      const rep = live.current.openRep
+      if (!rep) return
+      const { data } = await chatsQuery(rep).eq('id', id).maybeSingle()
+      const row = data as unknown as OpenChat | null
+      setOpenList((list) => {
+        const rest = list.filter((c) => c.id !== id)
+        return row ? upsertSorted(rest, row, 'last_message_at') : rest
+      })
     }
-    void loadCounts()
-    // Live rep status and counts.
+    const refreshLead = async (clientId: string) => {
+      if (!live.current.showLeads) return
+      const { data } = await leadsQuery().eq('id', clientId).maybeSingle()
+      const row = data as Lead | null
+      setLeads((list) => {
+        if (!list) return list
+        const rest = list.filter((l) => l.id !== clientId)
+        return row ? upsertSorted(rest, row, 'created_at') : rest
+      })
+    }
+    // Live rep status, counts and the open lists — one changed row at a time.
     const channel = supabase
       .channel('overview-profiles')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, load)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'conversations' }, () => {
-        void loadCounts()
-        void loadOpen()
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, (p) => {
+        if (p.eventType === 'UPDATE') {
+          const row = p.new as Profile
+          setReps((list) => list.map((r) => (r.id === row.id ? { ...r, ...row } : r)))
+        } else loadReps()
       })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'clients' }, () => void loadCounts())
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'conversations' }, (p) => {
+        recount()
+        const row = (p.eventType === 'DELETE' ? p.old : p.new) as { id?: string; client_id?: string }
+        if (!row.id) return
+        if (p.eventType === 'DELETE') setOpenList((list) => list.filter((c) => c.id !== row.id))
+        else void refreshChat(row.id)
+        // A lead's chat was assigned or moved: refresh its badge.
+        const leadId = row.client_id
+        if (leadId && live.current.leads?.some((l) => l.id === leadId)) void refreshLead(leadId)
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'clients' }, (p) => {
+        recount()
+        const id = ((p.new as { id?: string })?.id ?? (p.old as { id?: string })?.id) as string | undefined
+        if (!id) return
+        if (p.eventType === 'DELETE') setLeads((list) => list && list.filter((l) => l.id !== id))
+        else void refreshLead(id)
+      })
       .subscribe()
     return () => {
+      window.clearTimeout(timer)
       void supabase.removeChannel(channel)
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   const now = useNow()
@@ -97,8 +187,7 @@ export default function Overview() {
       ? d.toLocaleTimeString(loc, { hour: 'numeric', minute: '2-digit' })
       : d.toLocaleDateString(loc, { day: 'numeric', month: 'short' })
   }
-  const chatsOf = (id: string) => openList.filter((c) => (id === 'waiting' ? !c.assigned_rep_id : c.assigned_rep_id === id))
-  const waitingCount = openList.filter((c) => !c.assigned_rep_id).length
+  const waitingCount = repCounts.waiting ?? 0
   const time = (iso: string) => new Date(iso).toLocaleTimeString(lang === 'ar' ? 'ar-EG' : 'en-GB', { hour: 'numeric', minute: '2-digit' })
 
   const tile = 'rounded-2xl border border-line bg-surface p-5 shadow-sm'
@@ -123,7 +212,7 @@ export default function Overview() {
           className={`${clickable} ${showLeads ? 'border-gold bg-gold-light' : ''}`}
         >
           <div className="text-sm text-ink-soft">{t('newLeadsToday')}</div>
-          <div className="mt-2 text-3xl font-bold tabular-nums">{leads?.length ?? '—'}</div>
+          <div className="mt-2 text-3xl font-bold tabular-nums">{leadCount ?? '—'}</div>
           <div className="mt-1 text-xs font-semibold text-gold-dark">{showLeads ? t('hideList') : t('tapToView')}</div>
         </button>
         <button type="button" onClick={() => navigate('/inbox')} className={clickable}>
@@ -170,8 +259,8 @@ export default function Overview() {
         {active.length === 0 && <p className="p-5 text-sm text-ink-soft">—</p>}
         {[...active.map((r) => ({ id: r.id, name: r.full_name || r.email || '—', rep: r as Profile | null })),
           ...(isOwner && waitingCount > 0 ? [{ id: 'waiting', name: t('waiting'), rep: null }] : [])].map((row) => {
-          const chats = isOwner ? chatsOf(row.id) : []
           const expanded = openRep === row.id
+          const chats = expanded ? openList : []
           const status = row.rep && (
             <Badge tone={isOnlineNow(row.rep, now) ? 'ok' : 'neutral'}>{isOnlineNow(row.rep, now) ? t('online') : t('offline')}</Badge>
           )
@@ -196,7 +285,7 @@ export default function Overview() {
                   <span className="truncate font-medium">{row.name}</span>
                 </span>
                 <span className="flex shrink-0 items-center gap-2">
-                  <Badge tone={row.rep ? 'gold' : 'danger'}>{chats.length} {t('openShort')}</Badge>
+                  <Badge tone={row.rep ? 'gold' : 'danger'}>{repCounts[row.id] ?? 0} {t('openShort')}</Badge>
                   {status}
                 </span>
               </button>

@@ -75,6 +75,9 @@ const ar = {
   viewInInbox: 'عرض في صندوق الرسائل',
   // inbox
   noChats: 'لا توجد محادثات',
+  loadMore: 'عرض المزيد',
+  loadOlder: 'عرض الرسائل الأقدم',
+  loadingMore: 'جارٍ التحميل…',
   selectChat: 'اختر محادثة لعرضها',
   filterOpen: 'مفتوحة',
   filterClosed: 'مغلقة',
@@ -279,6 +282,9 @@ const en: Strings = {
   viewInInbox: 'View in inbox',
   // inbox
   noChats: 'No chats',
+  loadMore: 'Load more',
+  loadOlder: 'Load older messages',
+  loadingMore: 'Loading…',
   selectChat: 'Pick a chat to open it',
   filterOpen: 'Open',
   filterClosed: 'Closed',

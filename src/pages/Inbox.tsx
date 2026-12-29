@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { kickDelivery, supabase } from '../lib/supabase'
 import { localName } from '../lib/names'
 import type { StringKey } from '../i18n/strings'
 import { useSearchParams } from 'react-router-dom'
-import { PLATFORMS, type Category, type Conversation, type Message, type Platform, type Profile, type WhatsAppTemplate } from '../lib/types'
+import { PLATFORMS, type Category, type Conversation, type ConversationRow, type Message, type Platform, type Profile, type WhatsAppTemplate } from '../lib/types'
+import { PAGE, appendPage, ilikePattern, upsertSorted, useDebounced, useLoadMoreSentinel } from '../lib/paging'
 import { useCategories } from '../lib/useCategories'
 import { PlatformTag, platformStyle } from '../components/PlatformTag'
 import ClientProfile, { CategoryChip } from '../components/ClientProfile'
@@ -13,6 +14,10 @@ import { useI18n } from '../i18n/I18nProvider'
 import { Button, Card, ErrorText, Input, Spinner } from '../components/ui'
 
 const WINDOW_MS = 24 * 60 * 60 * 1000
+
+// The list loads only what it shows; `!inner` lets the client filters (category, search) run on the server.
+const LIST_COLS =
+  'id, client_id, status, assigned_rep_id, unread_count, last_message_at, last_message_preview, last_inbound_at, client:clients!inner(id, name, external_id, platform, category_id, duplicate_status)'
 
 function useTimeFormat() {
   const { lang } = useI18n()
@@ -34,7 +39,10 @@ export default function Inbox() {
   const [status, setStatus] = useState<'open' | 'closed'>('open')
   const [repFilter, setRepFilter] = useState<string>('all') // owner: 'all' | 'waiting' | rep id
   const [query, setQuery] = useState('')
-  const [convs, setConvs] = useState<Conversation[] | null>(null)
+  const [convs, setConvs] = useState<ConversationRow[] | null>(null)
+  const [hasMore, setHasMore] = useState(false)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [selectedConv, setSelectedConv] = useState<Conversation | null>(null)
   const [people, setPeople] = useState<Profile[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [showSim, setShowSim] = useState(false)
@@ -81,33 +89,122 @@ export default function Inbox() {
     kickDelivery()
   }, [])
 
+  const search = useDebounced(query.trim())
+
+  // One query builder for the first page, "Load more" and single-row realtime refreshes,
+  // so a refreshed row is kept only if it still matches the filters.
+  const listQuery = useCallback(() => {
+    let q = supabase.from('conversations').select(LIST_COLS).eq('status', status)
+    if (isOwner && repFilter === 'waiting') q = q.is('assigned_rep_id', null)
+    else if (isOwner && repFilter !== 'all') q = q.eq('assigned_rep_id', repFilter)
+    if (catFilter === 'none') q = q.is('client.category_id', null)
+    else if (catFilter !== 'all') q = q.eq('client.category_id', catFilter)
+    const pat = ilikePattern(search)
+    if (pat) q = q.or(`name.ilike.${pat},external_id.ilike.${pat}`, { referencedTable: 'client' })
+    return q
+  }, [status, isOwner, repFilter, catFilter, search])
+
+  const reqId = useRef(0)
   const load = useCallback(async () => {
-    const { data } = await supabase
-      .from('conversations')
-      .select('*, client:clients(*)')
-      .eq('status', status)
+    const id = ++reqId.current
+    setConvs(null)
+    const { data } = await listQuery().order('last_message_at', { ascending: false }).limit(PAGE)
+    if (id !== reqId.current) return // filters changed while loading
+    const rows = (data as unknown as ConversationRow[]) ?? []
+    setConvs(rows)
+    setHasMore(rows.length === PAGE)
+  }, [listQuery])
+
+  const loadMore = async () => {
+    if (!convs?.length || loadingMore || !hasMore) return
+    const id = reqId.current
+    setLoadingMore(true)
+    const last = convs[convs.length - 1]
+    const { data } = await listQuery()
+      .lte('last_message_at', last.last_message_at)
       .order('last_message_at', { ascending: false })
-      .limit(300)
-    setConvs((data as Conversation[]) ?? [])
-  }, [status])
+      .limit(PAGE)
+    setLoadingMore(false)
+    if (id !== reqId.current) return
+    const rows = (data as unknown as ConversationRow[]) ?? []
+    setConvs((list) => (list ? appendPage(list, rows) : list))
+    setHasMore(rows.length === PAGE)
+  }
+  const sentinel = useLoadMoreSentinel(() => void loadMore(), hasMore && !loadingMore)
+
+  // Realtime: re-read only the chat that changed (a few hundred bytes), never the whole list.
+  const listQueryRef = useRef(listQuery)
+  const hasMoreRef = useRef(hasMore)
+  useEffect(() => {
+    listQueryRef.current = listQuery
+    hasMoreRef.current = hasMore
+  })
+  const refreshRow = useCallback(async (col: 'id' | 'client_id', value: string) => {
+    const { data } = await listQueryRef.current().eq(col, value).maybeSingle()
+    const row = data as unknown as ConversationRow | null
+    setConvs((list) => {
+      if (!list) return list
+      const rest = list.filter((c) => c[col] !== value)
+      if (!row) return rest
+      // A row older than the last loaded one belongs to a page not loaded yet.
+      const last = rest[rest.length - 1]
+      const known = list.some((c) => c.id === row.id)
+      if (!known && hasMoreRef.current && last && row.last_message_at < last.last_message_at) return rest
+      return upsertSorted(rest, row, 'last_message_at')
+    })
+  }, [])
+
+  const selectedIdRef = useRef(selectedId)
+  useEffect(() => {
+    selectedIdRef.current = selectedId
+  })
+  const loadSelected = useCallback(async (id: string) => {
+    const { data } = await supabase.from('conversations').select('*, client:clients(*)').eq('id', id).maybeSingle()
+    if (selectedIdRef.current === id) setSelectedConv(data as Conversation | null) // ignore a chat no longer open
+  }, [])
+
+  useEffect(() => {
+    if (selectedId) void loadSelected(selectedId)
+    else setSelectedConv(null)
+  }, [selectedId, loadSelected])
+
+  const selectedRef = useRef<Conversation | null>(null)
+  useEffect(() => {
+    selectedRef.current = selectedConv
+  })
 
   useEffect(() => {
     void load()
-    let timer: number | undefined
-    const reload = () => {
-      window.clearTimeout(timer)
-      timer = window.setTimeout(() => void load(), 250)
-    }
+  }, [load])
+
+  useEffect(() => {
     const ch = supabase
       .channel('inbox-conversations')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'conversations' }, reload)
-      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'clients' }, reload)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'conversations' }, (p) => {
+        const id = ((p.new as { id?: string })?.id ?? (p.old as { id?: string })?.id) as string | undefined
+        if (!id) return
+        if (p.eventType === 'DELETE') setConvs((list) => list && list.filter((c) => c.id !== id))
+        else void refreshRow('id', id)
+        if (selectedRef.current?.id === id) void loadSelected(id)
+      })
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'clients' }, (p) => {
+        const clientId = (p.new as { id: string }).id
+        void refreshRow('client_id', clientId)
+        const sel = selectedRef.current
+        if (sel?.client_id === clientId) void loadSelected(sel.id)
+      })
       .subscribe()
     return () => {
-      window.clearTimeout(timer)
       void supabase.removeChannel(ch)
     }
-  }, [load])
+  }, [refreshRow, loadSelected])
+
+  // After an action in the open chat: refresh it and its row (realtime does too; this is the fallback).
+  const onChanged = useCallback(() => {
+    if (!selectedId) return
+    void loadSelected(selectedId)
+    void refreshRow('id', selectedId)
+  }, [selectedId, loadSelected, refreshRow])
 
   useEffect(() => {
     if (!isOwner) return
@@ -125,15 +222,9 @@ export default function Inbox() {
     return p ? p.full_name || p.email : '—'
   }
 
-  const visible = (convs ?? []).filter((c) => {
-    if (isOwner && repFilter === 'waiting' && c.assigned_rep_id !== null) return false
-    if (isOwner && repFilter !== 'all' && repFilter !== 'waiting' && c.assigned_rep_id !== repFilter) return false
-    if (catFilter === 'none' && c.client.category_id) return false
-    if (catFilter !== 'all' && catFilter !== 'none' && c.client.category_id !== catFilter) return false
-    const q = query.trim().toLowerCase()
-    return !q || c.client.name.toLowerCase().includes(q) || c.client.external_id.toLowerCase().includes(q)
-  })
-  const selected = (convs ?? []).find((c) => c.id === selectedId) ?? null
+  const visible = convs ?? []
+  // Same as before: the open chat closes when it moves to the other tab (closed / reopened).
+  const selected = selectedConv && selectedConv.id === selectedId && selectedConv.status === status ? selectedConv : null
 
   if (!profile) return null
 
@@ -254,13 +345,20 @@ export default function Inbox() {
               </div>
             </button>
           ))}
+          {hasMore && (
+            <div ref={sentinel} className="p-3 text-center">
+              <Button variant="ghost" className="w-full" disabled={loadingMore} onClick={() => void loadMore()}>
+                {loadingMore ? t('loadingMore') : t('loadMore')}
+              </Button>
+            </div>
+          )}
         </div>
       </section>
 
       {/* Thread */}
       <section className={`${selected ? 'flex' : 'hidden md:flex'} min-w-0 flex-1 flex-col`}>
         {selected ? (
-          <Thread key={selected.id} conv={selected} people={people} categories={categories} onBack={() => setSelectedId(null)} onChanged={load} />
+          <Thread key={selected.id} conv={selected} people={people} categories={categories} onBack={() => setSelectedId(null)} onChanged={onChanged} />
         ) : (
           <div className="flex flex-1 items-center justify-center p-6 text-sm text-ink-soft">{t('selectChat')}</div>
         )}
@@ -273,7 +371,6 @@ export default function Inbox() {
           onClose={() => {
             setShowBulk(false)
             exitSelect()
-            void load()
           }}
         />
       )}
@@ -287,6 +384,11 @@ function Thread({ conv, people, categories, onBack, onChanged }: { conv: Convers
   const { t } = useI18n()
   const fmt = useTimeFormat()
   const [messages, setMessages] = useState<Message[] | null>(null)
+  const [hasOlder, setHasOlder] = useState(false)
+  const [loadingOlder, setLoadingOlder] = useState(false)
+  const scroller = useRef<HTMLDivElement>(null)
+  const keepOffset = useRef<number | null>(null) // distance from the bottom to keep while older messages load
+  const lastId = useRef<string | null>(null)
   const [draft, setDraft] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -308,14 +410,19 @@ function Thread({ conv, people, categories, onBack, onChanged }: { conv: Convers
       .then(({ data }) => setTemplates((data as WhatsAppTemplate[]) ?? []))
   }, [conv.client.platform])
 
+  // Latest 50 messages, newest last; older ones load on request.
+  const latest = useCallback(
+    () => supabase.from('messages').select('*').eq('conversation_id', conv.id).order('created_at', { ascending: false }).limit(PAGE),
+    [conv.id],
+  )
   useEffect(() => {
     let alive = true
-    supabase
-      .from('messages')
-      .select('*')
-      .eq('conversation_id', conv.id)
-      .order('created_at')
-      .then(({ data }) => alive && setMessages((data as Message[]) ?? []))
+    latest().then(({ data }) => {
+      if (!alive) return
+      const rows = (data as Message[]) ?? []
+      setMessages(rows.reverse())
+      setHasOlder(rows.length === PAGE)
+    })
     const ch = supabase
       .channel(`thread-${conv.id}`)
       .on(
@@ -333,15 +440,48 @@ function Thread({ conv, people, categories, onBack, onChanged }: { conv: Convers
       alive = false
       void supabase.removeChannel(ch)
     }
-  }, [conv.id])
+  }, [conv.id, latest])
+
+  const loadOlder = async () => {
+    if (!messages?.length || loadingOlder) return
+    setLoadingOlder(true)
+    const { data } = await supabase
+      .from('messages')
+      .select('*')
+      .eq('conversation_id', conv.id)
+      .lte('created_at', messages[0].created_at)
+      .order('created_at', { ascending: false })
+      .limit(PAGE)
+    setLoadingOlder(false)
+    const rows = (data as Message[]) ?? []
+    const el = scroller.current
+    if (el) keepOffset.current = el.scrollHeight - el.scrollTop
+    setMessages((m) => {
+      if (!m) return m
+      const seen = new Set(m.map((x) => x.id))
+      return [...rows.filter((x) => !seen.has(x.id)).reverse(), ...m]
+    })
+    setHasOlder(rows.length === PAGE)
+  }
 
   // Opening your own chat marks it read.
   useEffect(() => {
     if (isMine && conv.unread_count > 0) void supabase.rpc('mark_read', { p_conv: conv.id }).then()
   }, [isMine, conv.id, conv.unread_count])
 
-  useEffect(() => {
-    bottom.current?.scrollIntoView({ block: 'end' })
+  // Older messages loaded: stay where the reader was. A new last message: jump to the bottom.
+  useLayoutEffect(() => {
+    const el = scroller.current
+    if (keepOffset.current !== null && el) {
+      el.scrollTop = el.scrollHeight - keepOffset.current
+      keepOffset.current = null
+      return
+    }
+    const newest = messages?.[messages.length - 1]?.id ?? null
+    if (newest !== lastId.current) {
+      lastId.current = newest
+      bottom.current?.scrollIntoView({ block: 'end' })
+    }
   }, [messages])
 
   const lastIn = conv.last_inbound_at ? new Date(conv.last_inbound_at).getTime() : 0
@@ -393,9 +533,14 @@ function Thread({ conv, people, categories, onBack, onChanged }: { conv: Convers
     setDraft('')
     setReplyTo(null)
     kickDelivery()
-    // Realtime appends the message; reload as a fallback if the socket is slow.
-    const { data } = await supabase.from('messages').select('*').eq('conversation_id', conv.id).order('created_at')
-    if (data) setMessages(data as Message[])
+    // Realtime appends the message; as a fallback if the socket is slow, merge in the latest page.
+    const { data } = await latest()
+    if (data)
+      setMessages((m) => {
+        const byId = new Map((m ?? []).map((x) => [x.id, x]))
+        for (const x of data as Message[]) byId.set(x.id, x)
+        return [...byId.values()].sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0))
+      })
   }
 
   const setStatus = async (s: 'open' | 'closed') => {
@@ -452,7 +597,14 @@ function Thread({ conv, people, categories, onBack, onChanged }: { conv: Convers
         )}
       </header>
 
-      <div className="flex-1 space-y-2 overflow-y-auto p-4">
+      <div ref={scroller} className="flex-1 space-y-2 overflow-y-auto p-4">
+        {hasOlder && (
+          <div className="flex justify-center">
+            <Button variant="ghost" className="px-3 py-1 text-xs" disabled={loadingOlder} onClick={() => void loadOlder()}>
+              {loadingOlder ? t('loadingMore') : t('loadOlder')}
+            </Button>
+          </div>
+        )}
         {messages === null && (
           <div className="flex justify-center p-6">
             <Spinner />

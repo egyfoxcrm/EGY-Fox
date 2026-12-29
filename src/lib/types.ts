@@ -56,6 +56,12 @@ export interface Conversation {
   client: Client
 }
 
+// A chat as the inbox list loads it: only the columns the list shows (the open chat loads in full).
+export type ConversationRow = Pick<
+  Conversation,
+  'id' | 'client_id' | 'status' | 'assigned_rep_id' | 'unread_count' | 'last_message_at' | 'last_message_preview' | 'last_inbound_at'
+> & { client: Pick<Client, 'id' | 'name' | 'external_id' | 'platform' | 'category_id' | 'duplicate_status'> }
+
 export interface Message {
   id: string
   conversation_id: string

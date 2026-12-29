@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { kickDelivery, supabase } from '../lib/supabase'
-import type { BroadcastOutcome, Conversation, WhatsAppTemplate } from '../lib/types'
+import type { BroadcastOutcome, Conversation, ConversationRow, WhatsAppTemplate } from '../lib/types'
 import { useAuth } from '../auth/AuthProvider'
 import { useI18n } from '../i18n/I18nProvider'
 import type { StringKey } from '../i18n/strings'
@@ -8,12 +8,12 @@ import { Button, Card, ErrorText } from './ui'
 import { PlatformTag } from './PlatformTag'
 
 const WINDOW_MS = 24 * 60 * 60 * 1000
-const inWindow = (c: Conversation) => !!c.last_inbound_at && Date.now() - new Date(c.last_inbound_at).getTime() < WINDOW_MS
+const inWindow = (c: ConversationRow) => !!c.last_inbound_at && Date.now() - new Date(c.last_inbound_at).getTime() < WINDOW_MS
 
 type ReportRow = { outcome: BroadcastOutcome; conversation: { client: { name: string; external_id: string; platform: Conversation['client']['platform'] } } | null }
 
 // One message to many chats. The server applies the platform rules; this shows a preview and the report.
-export default function BroadcastDialog({ convs, onClose }: { convs: Conversation[]; onClose: () => void }) {
+export default function BroadcastDialog({ convs, onClose }: { convs: ConversationRow[]; onClose: () => void }) {
   const { profile, isOwner } = useAuth()
   const { t } = useI18n()
   const [templates, setTemplates] = useState<WhatsAppTemplate[]>([])
